@@ -90,7 +90,9 @@ separate per-incarnation documents as eligible processes enter and leave the
 sampled scope; it never creates a cross-process aggregate.
 
 Passive discovery uses ordinary procfs/filesystem access and loads no supplied
-module. Add `--observe-providers` to a PID scan/watch or PID inspection for
+module. In the source tree, [`--usdt`](docs/usage.md#checking-crypto-auditing-usdt-notes)
+checks a snapshot for recognized crypto-auditing notes without attaching
+probes. Add `--observe-providers` to a PID scan/watch or PID inspection for
 bounded public lifecycle/query observation. Report/check automatically use the
 installed `osslscope-provider-observation` and `osslscope-focused-count` pair.
 Doctor checks inventory, namespace and companion integrity and performs

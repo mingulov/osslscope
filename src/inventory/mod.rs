@@ -5,6 +5,7 @@
 pub mod cli;
 pub mod elf;
 pub mod scope;
+mod usdt;
 pub mod watch;
 
 pub(crate) mod backing;

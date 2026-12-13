@@ -233,7 +233,7 @@ impl ScopedScanner {
     ) -> ObservationSnapshot {
         let original = self.limits.timeout;
         self.limits.timeout = original.min(timeout);
-        let snapshot = self.snapshot_inner(true, cancel);
+        let snapshot = self.snapshot_inner(true, cancel, None);
         self.limits.timeout = original;
         ObservationSnapshot {
             snapshot,
@@ -245,9 +245,18 @@ impl ScopedScanner {
     }
     /// Cancel-aware sample (see [`Self::snapshot_for_with_cancel`]).
     pub(crate) fn snapshot_with_cancel(&mut self, cancel: &AtomicBool) -> Snapshot {
-        self.snapshot_inner(false, cancel)
+        self.snapshot_inner(false, cancel, None)
     }
-    fn snapshot_inner(&mut self, full: bool, cancel: &AtomicBool) -> Snapshot {
+    /// One passive CLI sample only; never opt a live session into note discovery.
+    pub(super) fn inventory_snapshot(&mut self, usdt: Option<&mut super::usdt::Index>) -> Snapshot {
+        self.snapshot_inner(false, &NEVER_CANCELLED, usdt)
+    }
+    fn snapshot_inner(
+        &mut self,
+        full: bool,
+        cancel: &AtomicBool,
+        usdt: Option<&mut super::usdt::Index>,
+    ) -> Snapshot {
         let clock = CaptureClock::start();
         let mut budget = Budget::new(&self.limits);
         budget.memory = self.scan_state.memory.clone();
@@ -318,6 +327,7 @@ impl ScopedScanner {
             !self.modules.is_empty(),
             &mut self.scan_state,
             cancel,
+            usdt,
         );
         budget.bytes = budget.bytes.saturating_add(result.totals.read_bytes);
         if let Some(before) = &before {

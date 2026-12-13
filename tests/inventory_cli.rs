@@ -757,3 +757,213 @@ fn human_scan_states_blindness_when_verified() {
         "blindness boundary stated, got: {text}"
     );
 }
+
+// Emit SystemTap notes with the assembler: no system sdt.h or tracing required.
+fn sdt(provider: &str, name: &str) -> String {
+    format!(
+        r#"
+        ".long 8, 2f-1f, 3\n"
+        ".asciz \"stapsdt\"\n"
+        "1: .quad 0,0,0\n"
+        ".asciz \"{provider}\", \"{name}\", \"PRIVATE_CANARY_args\"\n"
+        "2: .balign 4\n"
+        "#
+    )
+}
+
+fn noted(f: &Fixture, name: &str, notes: &str) -> PathBuf {
+    f.build(
+        name,
+        &format!(
+            r#"
+            int OSSL_provider_init(void) {{ return 1; }}
+            __asm__(".pushsection .note.stapsdt,\"\",@note\n"
+                    ".balign 4\n"
+                    {notes}
+                    ".popsection\n");
+            "#
+        ),
+        true,
+    )
+}
+
+#[test]
+fn usdt_inspection_preserves_v1_and_joins_notes_only_to_their_own_digest() {
+    let f = Fixture::new();
+    let plain = f.module();
+    let unrelated = sdt("crypto_auditing_extra", "data") + &sdt("crypto_auditing", "data_extra");
+    let other = noted(&f, "other", &unrelated);
+    let known = noted(&f, "known", &(unrelated + &sdt("crypto_auditing", "data")));
+    let mut args = vec!["inspect", "--json"];
+    for path in [&known, &other, &plain, &known] {
+        args.extend(["--module", path.to_str().unwrap()]);
+    }
+    let old = cli(&args);
+    assert!(old.status.success());
+    args.push("--usdt");
+    let output = cli(&args);
+    assert!(output.status.success(), "{output:?}");
+    let doc = json(&output);
+    assert_eq!(doc["schema_version"], "osslscope.discovery.usdt.v1");
+    assert_eq!(doc["inventory"], json(&old));
+    assert_eq!(
+        doc["inventory"]["capabilities"]["execution"],
+        "not_observed"
+    );
+    let statuses = &doc["crypto_auditing_usdt_by_sha256"];
+    assert_eq!(statuses.as_object().unwrap().len(), 3);
+    assert_eq!(statuses[digest(&known)], "present");
+    assert_eq!(statuses[digest(&other)], "none_found");
+    assert_eq!(statuses[digest(&plain)], "none_found");
+    redacted(&output, &f);
+    assert!(!f.0.join("PRIVATE_CANARY_executed").exists());
+
+    let human = cli(&["inspect", "--module", known.to_str().unwrap(), "--usdt"]);
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(text.contains("crypto_auditing_usdt=present"), "{text}");
+    assert!(text.contains("not activity or coverage"), "{text}");
+    assert!(!text.contains("PRIVATE_CANARY_args"));
+}
+
+#[test]
+fn usdt_recognizes_each_basic_and_extended_name_but_not_lookalikes() {
+    let f = Fixture::new();
+    for name in [
+        "new_context",
+        "release_context",
+        "word_data",
+        "string_data",
+        "blob_data",
+        "new_context_with_data",
+        "data",
+    ] {
+        let path = noted(&f, name, &sdt("crypto_auditing", name));
+        let out = cli(&[
+            "inspect",
+            "--usdt",
+            "--json",
+            "--module",
+            path.to_str().unwrap(),
+        ]);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(
+            json(&out)["crypto_auditing_usdt_by_sha256"][digest(&path)],
+            "present",
+            "{name}"
+        );
+    }
+    let note = sdt("crypto_auditing", "data");
+    let other = noted(
+        &f,
+        "wrong",
+        &(note.replace("stapsdt", "notasdt") + &note.replace("1f, 3", "1f, 4")),
+    );
+    let out = cli(&[
+        "inspect",
+        "--usdt",
+        "--json",
+        "--module",
+        other.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        json(&out)["crypto_auditing_usdt_by_sha256"][digest(&other)],
+        "none_found"
+    );
+}
+
+#[test]
+fn usdt_incomplete_notes_are_unknown_and_unreadable_inputs_keep_their_errors() {
+    let f = Fixture::new();
+    let good = sdt("crypto_auditing", "word_data");
+    let stripped = noted(&f, "no-sections", &good);
+    let mut bytes = fs::read(&stripped).unwrap();
+    // ELF64 fixture: remove section-table access while preserving program headers.
+    bytes[40..48].fill(0);
+    bytes[60..64].fill(0);
+    fs::write(&stripped, bytes).unwrap();
+    let files = [
+        stripped,
+        noted(&f, "truncated", &(good.clone() + r#"".long 8, 64, 3\n""#)),
+        // Exclude the last string terminator from the descriptor.
+        noted(&f, "unterminated", &good.replace("2f-1f", "2f-1f-1")),
+        noted(&f, "too-many", r#"".rept 4097\n.long 0,0,0\n.endr\n""#),
+        // One valid, unrelated record: only the byte limit should stop it.
+        noted(
+            &f,
+            "over-budget",
+            r#"".long 8, 1048576, 3\n.asciz \"foreign\"\n.zero 1048576\n""#,
+        ),
+    ];
+    let mut args = vec![
+        "inspect",
+        "--json",
+        "--usdt",
+        "--module",
+        "/PRIVATE_CANARY_missing_usdt",
+    ];
+    for file in &files {
+        args.extend(["--module", file.to_str().unwrap()]);
+    }
+    let out = cli(&args);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let doc = json(&out);
+    assert_eq!(doc["inventory"]["errors"][0]["reason"], "unavailable");
+    assert_eq!(doc["inventory"]["errors"][0]["input_index"], 0);
+    let statuses = &doc["crypto_auditing_usdt_by_sha256"];
+    assert_eq!(statuses.as_object().unwrap().len(), files.len());
+    for path in files {
+        assert_eq!(statuses[digest(&path)], "unknown", "{path:?}");
+    }
+    redacted(&out, &f);
+}
+
+#[test]
+fn usdt_mapped_inventory_only_exports_final_selected_objects() {
+    let f = Fixture::new();
+    let module = noted(&f, "mapped", &sdt("crypto_auditing", "new_context"));
+    let child = f.child(&module);
+    let pid = child.0.id().to_string();
+    for args in [
+        vec![
+            "scan",
+            "--pid",
+            &pid,
+            "--module",
+            module.to_str().unwrap(),
+            "--usdt",
+            "--json",
+        ],
+        vec!["inspect", "--pid", &pid, "--usdt", "--json"],
+    ] {
+        let out = cli(&args);
+        assert!(matches!(out.status.code(), Some(0 | 3)), "{out:?}");
+        let doc = json(&out);
+        let modules = doc["inventory"]["processes"][0]["modules"]
+            .as_array()
+            .unwrap();
+        let statuses = &doc["crypto_auditing_usdt_by_sha256"];
+        assert_eq!(statuses[digest(&module)], "present");
+        assert_eq!(statuses.as_object().unwrap().len(), modules.len());
+        assert_eq!(
+            doc["inventory"]["processes"][0]["execution"],
+            "not_observed"
+        );
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("PRIVATE_CANARY_args"));
+    }
+}
+
+#[test]
+fn usdt_is_passive_and_snapshot_only() {
+    for flags in [
+        vec!["--usdt", "--usdt"],
+        vec!["--watch", "--usdt"],
+        vec!["--usdt", "--observe-providers"],
+        vec!["--watch", "--observe-crypto", "--usdt"],
+    ] {
+        let mut args = vec!["scan", "--pid", "2147483647"];
+        args.extend(flags);
+        let out = cli(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty());
+    }
+}

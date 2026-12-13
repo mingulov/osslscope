@@ -85,9 +85,9 @@ useful discovery-only output. Invalid grammar exits 2; output failure exits 1.
 ## Passive discovery
 
 ```sh
-osslscope scan [--pid PID ...] [--cgroup PATH] [--module PATH ...] [--watch [--interval S] [--duration S]] [--json] [--resolve-paths] [-v]
-osslscope inspect --pid PID [--json] [--resolve-paths] [-v]
-osslscope inspect --module PATH [--module PATH ...] [--json] [--resolve-paths] [-v]
+osslscope scan [--pid PID ...] [--cgroup PATH] [--module PATH ...] [--watch [--interval S] [--duration S] | --usdt] [--json] [--resolve-paths] [-v]
+osslscope inspect --pid PID [--json] [--usdt] [--resolve-paths] [-v]
+osslscope inspect --module PATH [--module PATH ...] [--json] [--usdt] [--resolve-paths] [-v]
 ```
 
 With no selectors, `scan` inventories visible numeric entries in the observer's
@@ -159,6 +159,46 @@ osslscope inspect --pid 1234
 osslscope inspect --module /usr/lib/x86_64-linux-gnu/libcrypto.so.3 --json
 osslscope inspect --module /usr/lib/x86_64-linux-gnu/ossl-modules/legacy.so --json
 ```
+
+### Checking crypto-auditing USDT notes
+
+In a source build, add `--usdt` to a single passive snapshot:
+
+```sh
+osslscope inspect --module /usr/lib/x86_64-linux-gnu/libcrypto.so.3 --usdt
+osslscope inspect --pid 1234 --usdt
+osslscope scan --pid 1234 --usdt --json
+```
+
+The human field `crypto_auditing_usdt=` describes the file with the
+listed SHA-256. A `locator_candidate` is still only a candidate for the
+mapped file. A dependency's notes do not count for its consumer.
+
+- `present`: at least one SystemTap note names the exact provider
+  `crypto_auditing` and a [recognized probe](https://github.com/latchset/crypto-auditing/blob/761ddf5185ed18698660a4524a7ba3c7b7ece218/docs/probe-points.md#L103-L160):
+  `new_context`, `release_context`, `word_data`, `string_data`, `blob_data`,
+  `new_context_with_data`, or `data`.
+- `none_found`: the scan completed and found no such note in the file's
+  standard `.note.stapsdt` sections. This says nothing about other providers,
+  nonstandard sections, or probes removed from the file.
+- `unknown`: section metadata is unavailable, the notes are incomplete or
+  unsupported, or the combined `.note.stapsdt` sections exceed 1 MiB or
+  4,096 notes per file. An unreadable or invalid file with no established
+  digest remains an inventory error or gap, never a `none_found` result.
+
+Use [crypto-auditing](https://github.com/latchset/crypto-auditing) for
+cooperative events from instrumented builds. Use osslscope's independent
+observation for supported stock builds or a separate view of API and
+callback entries. A note alone does not establish attachability, runtime
+activity or semantic coverage. Do not add counts from the two sources.
+
+`--usdt` inspects already acquired ELF bytes. It never loads a library,
+attaches a probe, reads argument values or enables tracing. It cannot be
+combined with `--watch`, `--observe-crypto` or `--observe-providers`.
+With `--usdt --json`, the [osslscope.discovery.usdt.v1 envelope](../schemas/discovery-usdt-v1.json)
+contains the original `osslscope.discovery.v1` document in `inventory` and a
+`crypto_auditing_usdt_by_sha256` map keyed by each listed file's **full**
+digest. Ordinary `--json`, watch output and inventory exit codes are unchanged.
 
 ### From snapshot to watch to scope
 
@@ -276,7 +316,7 @@ cooperative cancellation and output-delivery limits.
 
 ### Discovery records and limits
 
-Both JSON modes use `schema_version: "osslscope.discovery.v1"`. Process output
+Without `--usdt`, both JSON modes use `schema_version: "osslscope.discovery.v1"`. Process output
 has `mode: "snapshot"`, selected PIDs, process/starttime identities, relevant
 module metadata, finite gaps, work totals, limits and capability status.
 Snapshot and process `interval` fields contain optional observer Unix-millisecond

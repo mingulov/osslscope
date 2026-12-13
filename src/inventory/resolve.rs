@@ -1085,6 +1085,7 @@ pub(crate) struct TerminalPathWriter<'a> {
     flag: bool,
     terminal: bool,
     sidecar: &'a ResolveSidecar,
+    usdt: Option<&'a super::usdt::Index>,
 }
 
 impl<'a> TerminalPathWriter<'a> {
@@ -1093,7 +1094,32 @@ impl<'a> TerminalPathWriter<'a> {
             flag,
             terminal,
             sidecar,
+            usdt: None,
         }
+    }
+
+    pub(super) fn with_usdt(mut self, usdt: Option<&'a super::usdt::Index>) -> Self {
+        self.usdt = usdt;
+        self
+    }
+
+    pub(super) fn usdt_legend(&self) -> &'static str {
+        if self.usdt.is_some() {
+            "crypto_auditing_usdt: file notes only, not activity or coverage.\n"
+        } else {
+            ""
+        }
+    }
+
+    fn usdt_fragment(&self, info: &ModuleInfo) -> String {
+        self.usdt
+            .map(|index| {
+                format!(
+                    " crypto_auditing_usdt={}",
+                    super::usdt::lookup(index, &info.sha256).word()
+                )
+            })
+            .unwrap_or_default()
     }
 
     /// One pid-route row's `path=` value (`None` = omit the
@@ -1211,11 +1237,12 @@ impl<'a> TerminalPathWriter<'a> {
         for process in processes {
             for module in &process.modules {
                 rows.push(format!(
-                    "  {} sha256={} identity={} size={} path={} version={}",
+                    "  {} sha256={} identity={} size={}{} path={} version={}",
                     module.info.kind.word(),
                     Self::short_sha(&module.info.sha256),
                     Self::human_identity(module.identity_status),
                     module.info.size_bytes,
+                    self.usdt_fragment(&module.info),
                     self.human_path(module),
                     Self::human_version(&module.info),
                 ));
@@ -1242,10 +1269,11 @@ impl<'a> TerminalPathWriter<'a> {
             .enumerate()
             .map(|(index, module)| {
                 let mut row = format!(
-                    "  {} sha256={} size={}",
+                    "  {} sha256={} size={}{}",
                     module.kind.word(),
                     Self::short_sha(&module.sha256),
                     module.size_bytes,
+                    self.usdt_fragment(module),
                 );
                 // Flag-on rows re-resolve (TTY) or placeholder
                 // (piped) via fragment_module; flag-absent rows
