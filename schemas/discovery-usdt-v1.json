@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://osslscope.dev/schemas/discovery-usdt-v1.json",
+  "title": "osslscope passive USDT inventory v1",
+  "description": "Opt-in --usdt --json envelope. Index only the distinct SHA-256 values of listed files in the enclosed discovery.v1 document. Never an activity, attachability or coverage claim.",
+  "type": "object",
+  "required": ["schema_version", "inventory", "crypto_auditing_usdt_by_sha256"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": { "const": "osslscope.discovery.usdt.v1" },
+    "inventory": {
+      "oneOf": [
+        { "$ref": "discovery-v1.json" },
+        { "$ref": "discovery-v1.json#/definitions/module_inventory" }
+      ]
+    },
+    "crypto_auditing_usdt_by_sha256": {
+      "type": "object",
+      "maxProperties": 16384,
+      "propertyNames": { "pattern": "^[0-9a-f]{64}$" },
+      "additionalProperties": { "enum": ["present", "none_found", "unknown"] }
+    }
+  }
+}

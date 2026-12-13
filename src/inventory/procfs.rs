@@ -418,6 +418,7 @@ struct Work<'a> {
     records_memory: Vec<crate::observation_memory::MemoryLease>,
     memory: Option<crate::observation_memory::MemoryPool>,
     options: &'a SnapshotOptions,
+    usdt: Option<&'a mut super::usdt::Index>,
     include_other: bool,
     /// Cooperative cancel token (v0.6.0 signals): checked
     /// between objects, between read chunks (codex F3 closes
@@ -730,7 +731,13 @@ impl Work<'_> {
         self.totals.objects_inspected += 1;
         // The external lease covers this parser; metadata.len() still bounds
         // growth between admission and its independent descriptor checks.
-        let result = elf::inspect_file_with_cancel(&mut file, metadata.len(), self.cancel);
+        let result = elf::inspect_file_budgeted_with_cancel(
+            &mut file,
+            metadata.len(),
+            None,
+            self.cancel,
+            self.usdt.as_deref_mut(),
+        );
         self.bank_inspect(key, file, metadata, fingerprint, lease, result)
     }
 
@@ -1486,6 +1493,7 @@ pub(super) fn snapshot_scoped_with_cancel(
         include_other,
         &mut ScanState::default(),
         cancel,
+        None,
     )
 }
 
@@ -1499,7 +1507,28 @@ pub(super) fn snapshot_reused(
     include_other: bool,
     state: &mut ScanState,
 ) -> Snapshot {
-    snapshot_reused_with_cancel(options, system, include_other, state, &NEVER_CANCELLED)
+    snapshot_reused_with_cancel(
+        options,
+        system,
+        include_other,
+        state,
+        &NEVER_CANCELLED,
+        None,
+    )
+}
+
+pub(super) fn inspect_pid(
+    options: &SnapshotOptions,
+    usdt: Option<&mut super::usdt::Index>,
+) -> Snapshot {
+    snapshot_reused_with_cancel(
+        options,
+        false,
+        false,
+        &mut ScanState::default(),
+        &NEVER_CANCELLED,
+        usdt,
+    )
 }
 
 pub(super) fn snapshot_reused_with_cancel(
@@ -1508,6 +1537,7 @@ pub(super) fn snapshot_reused_with_cancel(
     include_other: bool,
     state: &mut ScanState,
     cancel: &AtomicBool,
+    usdt: Option<&mut super::usdt::Index>,
 ) -> Snapshot {
     state.records_memory.clear();
     let clock = CaptureClock::start();
@@ -1527,6 +1557,7 @@ pub(super) fn snapshot_reused_with_cancel(
     let mut work = Work {
         records_memory: Vec::new(),
         memory: state.memory.clone(),
+        usdt,
         include_other,
         cancel,
         options,
@@ -1750,6 +1781,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         let mut state = ScanState::default();
@@ -1797,6 +1829,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         let path = std::env::temp_dir().join(format!("b1-bank-{}", std::process::id()));
@@ -1855,6 +1888,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         let path = std::env::temp_dir().join(format!("b1-err-{}", std::process::id()));
@@ -1907,6 +1941,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         let path = std::env::temp_dir().join(format!("b1-chg-{}", std::process::id()));
@@ -1967,6 +2002,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         let path = std::env::temp_dir().join(format!("b1-ontime-{}", std::process::id()));
@@ -2050,6 +2086,7 @@ mod tests {
                 resolve_staged: Vec::new(),
                 resolve_bytes: 0,
                 parsed_cache: None,
+                usdt: None,
                 prefill_used: 0,
             };
             assert!(
@@ -2106,6 +2143,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: Some(cache.clone()),
+            usdt: None,
             prefill_used: 0,
         };
         work.prefill_parsed_cache(&mut file, &metadata, &info);
@@ -2272,6 +2310,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         for _ in 0..3 {
@@ -2317,6 +2356,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         assert_eq!(
@@ -2343,6 +2383,7 @@ mod tests {
             resolve_staged: Vec::new(),
             resolve_bytes: 0,
             parsed_cache: None,
+            usdt: None,
             prefill_used: 0,
         };
         assert_eq!(
