@@ -43,20 +43,28 @@ pub fn inspect_file_with_cancel(
     max_bytes: u64,
     cancel: &AtomicBool,
 ) -> Result<ModuleInfo, GapReason> {
-    inspect_file_budgeted_with_cancel(file, max_bytes, None, cancel)
+    inspect_file_budgeted_with_cancel(file, max_bytes, None, cancel, None)
 }
 pub(crate) fn inspect_file_budgeted(
     file: &mut File,
     max_bytes: u64,
     memory: Option<&crate::observation_memory::MemoryPool>,
 ) -> Result<ModuleInfo, GapReason> {
-    inspect_file_budgeted_with_cancel(file, max_bytes, memory, &NEVER_CANCELLED)
+    inspect_file_budgeted_with_cancel(file, max_bytes, memory, &NEVER_CANCELLED, None)
 }
-pub(crate) fn inspect_file_budgeted_with_cancel(
+pub(super) fn inspect_file_with_usdt(
+    file: &mut File,
+    max_bytes: u64,
+    index: Option<&mut super::usdt::Index>,
+) -> Result<ModuleInfo, GapReason> {
+    inspect_file_budgeted_with_cancel(file, max_bytes, None, &NEVER_CANCELLED, index)
+}
+pub(super) fn inspect_file_budgeted_with_cancel(
     file: &mut File,
     max_bytes: u64,
     memory: Option<&crate::observation_memory::MemoryPool>,
     cancel: &AtomicBool,
+    usdt: Option<&mut super::usdt::Index>,
 ) -> Result<ModuleInfo, GapReason> {
     let before = file.metadata().map_err(|_| GapReason::Unavailable)?;
     if !before.is_file() {
@@ -186,7 +194,15 @@ pub(crate) fn inspect_file_budgeted_with_cancel(
         file_openssl_version,
         file_version_status,
     };
+    // Inspect the exact admitted bytes. Do not reopen an operator path or
+    // change the ModuleInfo used by strict discovery.v1 and active readers.
+    let probes = usdt
+        .map(|index| super::usdt::inspect(&bytes, &elf, cancel).map(|status| (index, status)))
+        .transpose()?;
     verify_unchanged(file, &before)?;
+    if let Some((index, status)) = probes {
+        index.insert(result.sha256.clone(), status);
+    }
     Ok(result)
 }
 
@@ -353,13 +369,13 @@ pub(crate) fn admit_parser_metadata(bytes: &[u8], cancel: &AtomicBool) -> Result
     Ok(())
 }
 
-fn file_slice(bytes: &[u8], offset: u64, size: usize) -> Result<&[u8], GapReason> {
+pub(super) fn file_slice(bytes: &[u8], offset: u64, size: usize) -> Result<&[u8], GapReason> {
     let start = usize::try_from(offset).map_err(|_| GapReason::MalformedElf)?;
     let end = start.checked_add(size).ok_or(GapReason::MalformedElf)?;
     bytes.get(start..end).ok_or(GapReason::MalformedElf)
 }
 
-fn read_word(bytes: &[u8], offset: usize, ctx: Ctx) -> Result<u32, GapReason> {
+pub(super) fn read_word(bytes: &[u8], offset: usize, ctx: Ctx) -> Result<u32, GapReason> {
     let word: [u8; 4] = file_slice(bytes, offset as u64, 4)?.try_into().unwrap();
     Ok(if ctx.is_little_endian() {
         u32::from_le_bytes(word)

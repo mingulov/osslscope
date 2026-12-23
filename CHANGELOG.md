@@ -1,6 +1,13 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # Changelog
 
+## Unreleased
+
+- Passive `scan` and `inspect` snapshots accept `--usdt` to check for
+  known crypto-auditing notes in each listed ELF file. The opt-in
+  `--usdt --json` envelope preserves the original inventory document.
+  Default output and tracing are unchanged.
+
 ## 0.8.0 (2026-11-26)
 
 - Robustness close-out over 0.7.0 (RnD): no new observation

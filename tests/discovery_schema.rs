@@ -328,3 +328,42 @@ fn v060_legacy_and_new_fixtures_pin_reader_break() {
     let legacy_doc: serde_json::Value = serde_json::from_str(&legacy).unwrap();
     assert!(legacy_doc["processes"][0].get("comm").is_none());
 }
+
+#[test]
+fn usdt_wraps_strict_v1_inventory_without_extending_legacy_rows() {
+    // Bundle the unchanged v1 resource by its published $id. The validator
+    // must not need network access for the envelope's relative references.
+    let mut schema: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/schemas/discovery-usdt-v1.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    schema["$defs"]["discovery"] = schema_doc();
+    let schema = schema.to_string();
+    let child = spawn_loaded_child();
+    let pid = child.0.id().to_string();
+    for args in [
+        [
+            "inspect",
+            "--module",
+            system_libcrypto(),
+            "--json",
+            "--usdt",
+        ],
+        ["scan", "--pid", &pid, "--json", "--usdt"],
+    ] {
+        let out = bin().args(args).output().unwrap();
+        assert!(matches!(out.status.code(), Some(0 | 3)), "{out:?}");
+        check_complete_schema(&schema, &out.stdout, true);
+        let mut doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let statuses = doc["crypto_auditing_usdt_by_sha256"]
+            .as_object_mut()
+            .unwrap();
+        let first = statuses.values_mut().next().expect("visible module");
+        *first = serde_json::json!("active");
+        check_complete_schema(&schema, &serde_json::to_vec(&doc).unwrap(), false);
+    }
+}

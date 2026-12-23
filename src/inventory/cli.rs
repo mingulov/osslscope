@@ -2,7 +2,7 @@
 //! Passive inventory commands. User supplied strings never enter diagnostics.
 use super::{
     Capabilities, Gap, GapReason, IdentityAvailability, InventoryState, Limits, ModuleInfo,
-    ObservationState, ProcessRecord, Snapshot, SnapshotOptions, WorkTotals, elf, snapshot,
+    ObservationState, ProcessRecord, Snapshot, SnapshotOptions, WorkTotals, elf, usdt,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-const HELP: &str = "usage: osslscope scan [--pid PID ...] [--cgroup PATH] [--module PATH ...] [--watch [--interval S] [--duration S]] [--json] [--resolve-paths] [-v]\n       osslscope inspect --pid PID [--json] [--resolve-paths] [-v]\n       osslscope inspect --module PATH [--module PATH ...] [--json] [--resolve-paths] [-v]\nAdd --observe-crypto to scan --watch for automatic per-process crypto observations.\n--resolve-paths re-resolves verified host paths at render time on TTY-attached human rows (default off; snapshot rows and --json already carry path evidence; never in diagnostics).\n-v/--verbose (repeatable, -vv = 2) raises human detail only: -v adds grouped gaps, per-module exports, and full per-process state; -vv adds per-object gap records and safe counters. Default human output is quiet; JSON output is complete at every level.\nPassive file-backed inventory; ELF exports and mappings do not prove activation or execution.\nProvider activation/interfaces remain unknown; execution is not_observed.\n";
+const HELP: &str = "usage: osslscope scan [--pid PID ...] [--cgroup PATH] [--module PATH ...] [--watch [--interval S] [--duration S] | --usdt] [--json] [--resolve-paths] [-v]\n       osslscope inspect --pid PID [--json] [--usdt] [--resolve-paths] [-v]\n       osslscope inspect --module PATH [--module PATH ...] [--json] [--usdt] [--resolve-paths] [-v]\n--usdt adds passive crypto_auditing USDT note availability (single snapshots only; --json uses the osslscope.discovery.usdt.v1 envelope). Notes do not imply activity or coverage.\nAdd --observe-crypto to scan --watch for automatic per-process crypto observations.\n--resolve-paths re-resolves verified host paths at render time on TTY-attached human rows (default off; snapshot rows and --json already carry path evidence; never in diagnostics).\n-v/--verbose (repeatable, -vv = 2) raises human detail only: -v adds grouped gaps, per-module exports, and full per-process state; -vv adds per-object gap records and safe counters. Default human output is quiet; JSON output is complete at every level.\nPassive file-backed inventory; ELF exports and mappings do not prove activation or execution.\nProvider activation/interfaces remain unknown; execution is not_observed.\n";
 const MEANING: &str = "Passive inventory: ELF exports and mappings do not prove activation or execution.\nProvider activation/interfaces: unknown; execution: not_observed.\n";
 /// One-line kind legend (v0.6.0 P0-5): decodes every `ObjectKind`
 /// word without source. Glosses mirror `elf.rs` classification
@@ -53,6 +53,7 @@ pub(crate) struct Options {
     pub(crate) modules: Vec<PathBuf>,
     pub(crate) cgroup: Option<PathBuf>,
     pub(crate) json: bool,
+    usdt: bool,
     pub(crate) watch: bool,
     pub(crate) interval: Option<Duration>,
     pub(crate) duration: Option<Duration>,
@@ -88,6 +89,8 @@ pub(crate) enum ParseError {
     NeedsScan(&'static str),
     /// A watch-scoped flag used without `--watch`.
     NeedsWatch(&'static str),
+    /// Note discovery is not a watch or active-observation backend.
+    UsdtNeedsSnapshot,
     /// Bare `inspect` (or flag-only) without a selector.
     InspectNeedsSelector,
     /// `inspect` with a conflicting selector combination.
@@ -106,6 +109,9 @@ impl ParseError {
             ParseError::Repeated(flag) => format!("flag {flag} is repeated"),
             ParseError::NeedsScan(flag) => format!("{flag} needs scan"),
             ParseError::NeedsWatch(flag) => format!("{flag} needs --watch"),
+            ParseError::UsdtNeedsSnapshot => {
+                "--usdt needs a passive snapshot without --watch".to_string()
+            }
             ParseError::InspectNeedsSelector => {
                 "inspect needs --pid PID or --module PATH".to_string()
             }
@@ -170,6 +176,7 @@ fn parse_inner(command: &str, args: &[String], allow_crypto: bool) -> Result<Opt
         pids: Vec::new(),
         modules: Vec::new(),
         json: false,
+        usdt: false,
         cgroup: None,
         watch: false,
         interval: None,
@@ -181,6 +188,8 @@ fn parse_inner(command: &str, args: &[String], allow_crypto: bool) -> Result<Opt
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" if !options.json => options.json = true,
+            "--usdt" if options.usdt => return Err(ParseError::Repeated("--usdt")),
+            "--usdt" => options.usdt = true,
             "--resolve-paths" if !options.resolve_paths => options.resolve_paths = true,
             // Repeatable, clamped at 2 after the loop. `-q`/`--quiet`
             // stay unknown (exit 2, empty stdout): the default is
@@ -246,6 +255,9 @@ fn parse_inner(command: &str, args: &[String], allow_crypto: bool) -> Result<Opt
                 });
             }
         }
+    }
+    if options.usdt && (options.watch || allow_crypto) {
+        return Err(ParseError::UsdtNeedsSnapshot);
     }
     if allow_crypto && (!crypto || !options.watch) {
         return Err(ParseError::NeedsWatch("--observe-crypto"));
@@ -337,7 +349,12 @@ fn file_key(metadata: &std::fs::Metadata) -> FileKey {
         metadata.ctime_nsec(),
     )
 }
-fn inspect_modules(paths: &[PathBuf], limits: Limits, resolve_paths: bool) -> ModuleInventory {
+fn inspect_modules(
+    paths: &[PathBuf],
+    limits: Limits,
+    resolve_paths: bool,
+    mut probes: Option<&mut usdt::Index>,
+) -> ModuleInventory {
     let started = Instant::now();
     let mut result = ModuleInventory {
         schema_version: "osslscope.discovery.v1",
@@ -424,7 +441,8 @@ fn inspect_modules(paths: &[PathBuf], limits: Limits, resolve_paths: bool) -> Mo
             // Bound any growth between admission and the parser's fstat to the
             // already charged length; inspect_file checks descriptor stability.
             result.totals.objects_inspected += 1;
-            let parsed = elf::inspect_file(&mut file, metadata.len());
+            let parsed =
+                elf::inspect_file_with_usdt(&mut file, metadata.len(), probes.as_deref_mut());
             if started.elapsed() >= result.limits.timeout {
                 return Err(GapReason::Deadline);
             }
@@ -835,6 +853,7 @@ pub(crate) fn human_snapshot(
 ) -> io::Result<()> {
     writer.write_all(MEANING.as_bytes())?;
     writer.write_all(LEGEND.as_bytes())?;
+    writer.write_all(paths.usdt_legend().as_bytes())?;
     human_snapshot_body(writer, snapshot, paths, verbosity, None)?;
     if super::snapshot_conclusively_without_openssl(snapshot) {
         writer.write_all(super::blindness_line().as_bytes())?;
@@ -939,6 +958,7 @@ fn human_modules(
     let level = verbosity.min(2);
     writer.write_all(MEANING.as_bytes())?;
     writer.write_all(LEGEND.as_bytes())?;
+    writer.write_all(paths.usdt_legend().as_bytes())?;
     let rows = paths.module_rows(&inventory.modules, &inventory.module_sources);
     // `module_rows` builds exactly one row per module in order;
     // the zips below append each module's own state.
@@ -1023,6 +1043,50 @@ fn render_json(value: &impl Serialize, writer: &mut impl Write) -> io::Result<()
     writer.write_all(b"\n")?;
     writer.flush()
 }
+
+/// Keep discovery.v1 byte-compatible for strict readers. In the opt-in
+/// envelope, only expose digests still listed after all scope, identity,
+/// deadline and "other object" filters, never the transient parser index.
+fn render_inventory_json<'a, T: Serialize>(
+    inventory: &T,
+    modules: impl Iterator<Item = &'a ModuleInfo>,
+    probes: Option<&usdt::Index>,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let Some(index) = probes else {
+        return render_json(inventory, writer);
+    };
+    #[derive(Serialize)]
+    struct WithUsdt<'a, T> {
+        schema_version: &'static str,
+        inventory: &'a T,
+        crypto_auditing_usdt_by_sha256: BTreeMap<&'a str, usdt::Availability>,
+    }
+    let statuses = modules
+        .map(|m| (m.sha256.as_str(), usdt::lookup(index, &m.sha256)))
+        .collect();
+    render_json(
+        &WithUsdt {
+            schema_version: "osslscope.discovery.usdt.v1",
+            inventory,
+            crypto_auditing_usdt_by_sha256: statuses,
+        },
+        writer,
+    )
+}
+
+fn render_snapshot_json(
+    snapshot: &Snapshot,
+    probes: Option<&usdt::Index>,
+    writer: &mut impl Write,
+) -> io::Result<()> {
+    let modules = snapshot
+        .processes
+        .iter()
+        .flat_map(|p| p.modules.iter().map(|m| &m.info));
+    render_inventory_json(snapshot, modules, probes, writer)
+}
+
 /// Validate the whole command before accessing procfs or supplied files.
 pub fn run(command: &str, args: &[String]) -> ExitCode {
     let stdout = io::stdout();
@@ -1060,6 +1124,7 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
         let render_paths = options.resolve_paths && !options.json;
         // Read before the Selection moves below consume the vectors.
         let verbosity = options.verbosity;
+        let mut probes = options.usdt.then(usdt::Index::new);
         if options.watch {
             let shutdown = match crate::shutdown::Shutdown::install() {
                 Ok(shutdown) => shutdown,
@@ -1153,15 +1218,16 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
                     return ExitCode::from(4);
                 }
             };
-            let result = scanner.snapshot();
+            let result = scanner.inventory_snapshot(probes.as_mut());
             let writer = super::resolve::TerminalPathWriter::new(
                 render_paths,
                 output.is_terminal(),
                 &result.resolve,
-            );
+            )
+            .with_usdt(probes.as_ref());
             // v0.6.0 P0-3 stdout split: rows by default, JSON opt-in.
             let rendered = if options.json {
-                render_json(&result, &mut output)
+                render_snapshot_json(&result, probes.as_ref(), &mut output)
             } else {
                 human_snapshot(&mut output, &result, &writer, verbosity)
             };
@@ -1176,19 +1242,23 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
                 result.exit_code()
             })
         } else if options.modules.is_empty() {
-            let result = snapshot(&SnapshotOptions {
-                pids: options.pids,
-                limits: Limits::default(),
-                resolve_paths: acquire,
-            });
+            let result = super::procfs::inspect_pid(
+                &SnapshotOptions {
+                    pids: options.pids,
+                    limits: Limits::default(),
+                    resolve_paths: acquire,
+                },
+                probes.as_mut(),
+            );
             let writer = super::resolve::TerminalPathWriter::new(
                 render_paths,
                 output.is_terminal(),
                 &result.resolve,
-            );
+            )
+            .with_usdt(probes.as_ref());
             // v0.6.0 P0-3 stdout split: rows by default, JSON opt-in.
             let rendered = if options.json {
-                render_json(&result, &mut output)
+                render_snapshot_json(&result, probes.as_ref(), &mut output)
             } else {
                 human_snapshot(&mut output, &result, &writer, verbosity)
             };
@@ -1203,15 +1273,21 @@ pub fn run(command: &str, args: &[String]) -> ExitCode {
                 result.exit_code()
             })
         } else {
-            let result = inspect_modules(&options.modules, Limits::default(), acquire);
+            let result = inspect_modules(
+                &options.modules,
+                Limits::default(),
+                acquire,
+                probes.as_mut(),
+            );
             let writer = super::resolve::TerminalPathWriter::new(
                 render_paths,
                 output.is_terminal(),
                 &result.resolve,
-            );
+            )
+            .with_usdt(probes.as_ref());
             // v0.6.0 P0-3 stdout split: rows by default, JSON opt-in.
             let rendered = if options.json {
-                render_json(&result, &mut output)
+                render_inventory_json(&result, result.modules.iter(), probes.as_ref(), &mut output)
             } else {
                 human_modules(&mut output, &result, &writer, verbosity)
             };
@@ -1699,6 +1775,7 @@ mod tests {
             &[PathBuf::from("/PRIVATE_CANARY_missing")],
             Limits::default(),
             false,
+            None,
         );
         assert_eq!(result.errors.len(), 1);
         assert_eq!(result.errors[0].reason, GapReason::Unavailable);
@@ -1988,7 +2065,7 @@ mod tests {
                 GapReason::Deadline,
             ),
         ] {
-            let result = inspect_modules(&paths, limits, false);
+            let result = inspect_modules(&paths, limits, false, None);
             assert_eq!(result.errors[0].reason, reason);
             assert_eq!(result.totals.objects_attempted, 0);
             assert_eq!(result.totals.read_bytes, 0);
@@ -2033,13 +2110,19 @@ mod tests {
         // acquiring — see
         // `v060_json_paths_come_from_custody_not_maps_text`).
         let executable = PathBuf::from("/bin/true");
-        let off = inspect_modules(std::slice::from_ref(&executable), Limits::default(), false);
+        let off = inspect_modules(
+            std::slice::from_ref(&executable),
+            Limits::default(),
+            false,
+            None,
+        );
         assert_eq!(off.modules.len(), 1);
         assert!(off.resolve.is_empty());
         let on = inspect_modules(
             std::slice::from_ref(&executable),
             Limits::default(),
             acquire_paths(false, false, false),
+            None,
         );
         assert_eq!(on.modules.len(), 1);
         assert_eq!(on.resolve.len(), 1);
@@ -2061,6 +2144,7 @@ mod tests {
                 ..Limits::default()
             },
             false,
+            None,
         );
         assert_eq!(denied.errors[0].reason, GapReason::ReadLimit);
         assert_eq!(denied.totals.read_bytes, 0);
@@ -2071,6 +2155,7 @@ mod tests {
                 ..Limits::default()
             },
             false,
+            None,
         );
         assert!(result.errors.is_empty());
         assert_eq!(result.modules.len(), 1);
@@ -2092,6 +2177,7 @@ mod tests {
                 ..Limits::default()
             },
             false,
+            None,
         );
         assert_eq!(result.modules.len(), 1);
         assert_eq!(result.errors[0].input_index, 1);
@@ -2120,6 +2206,7 @@ mod tests {
                 ..Limits::default()
             },
             false,
+            None,
         );
         std::fs::remove_file(path).unwrap();
         assert!(result.totals.read_bytes > 0, "test must admit a read");
@@ -2148,6 +2235,7 @@ mod tests {
                 ..Limits::default()
             },
             false,
+            None,
         );
         std::fs::remove_file(path).unwrap();
         assert_eq!(result.errors.len(), 2);
