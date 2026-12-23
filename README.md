@@ -23,6 +23,24 @@ retain their historical artifact-specific scope. This is not
 the feature-complete milestone once planned under the v0.7.0
 number; see the [roadmap](ROADMAP.md).
 
+> **Warning: known safety limits of 0.8.0. Do not trace on production
+> machines.** Found by code review on 2026-12-23; not yet fixed in a
+> release. Passive discovery (`inspect`, and `scan` without
+> `--observe-crypto`) sets no hooks and is not affected.
+>
+> - **Linux 6.13 and newer (x86-64):** hook programs can run on a stack that
+>   all threads of a CPU share. A second thread can then overwrite the data
+>   of the first, so results can be wrong. This may also be the cause of the
+>   kernel crashes described in the [quarantine
+>   note](docs/kernel-quarantine-note.md); that is not proven.
+> - **Some 6.11 to 6.13 kernels:** a sandboxed (seccomp) program can be
+>   killed when the return of one of its functions is hooked. osslscope does
+>   not check for this.
+> - **Counts can be too low** when one hook program interrupts another on
+>   the same CPU. Such losses are not reported.
+>
+> Try it in a virtual machine or on a test machine first.
+
 ## Support matrix (0.8.0 lane)
 
 | Requirement | Lane |
